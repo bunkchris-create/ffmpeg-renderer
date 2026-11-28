@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""Safe, minimal deployable FastAPI service around the existing CLI worker."""
+
+"""Secure, minimal deployable FastAPI service around the existing CLI worker."""
+
 from __future__ import annotations
 
-import json
+import asyncio
+import os
+import shutil
+import subprocess
+import threading
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -15,11 +21,17 @@ from fastapi.responses import FileResponse
 from src.worker import render  # type: ignore[import-not-found]
 
 # ---------------------------------------------------------------------------
-# Configuration
+# Configuration – fail closed if FFMPEG_RENDERER_BEARER_TOKEN is not set
 # ---------------------------------------------------------------------------
-BEARER_TOKEN: str = ""  # set via env var for authentication
-WORK_DIR: Path = Path(__file__).resolve().parent.parent / ".work"
-OUTPUT_DIR: Path = Path(__file__).resolve().parent.parent / ".output"
+
+_BEARER_TOKEN: str = os.environ.get("FFMPEG_RENDERER_BEARER_TOKEN", "")
+if not _BEARER_TOKEN:
+    raise RuntimeError(
+        "FFMPEG_RENDERER_BEARER_TOKEN environment variable must be set at startup."
+    )
+
+WORK_DIR: Path = Path(os.environ.get("FFMPEG_RENDERER_WORK_DIR", ".work"))
+OUTPUT_DIR: Path = Path(os.environ.get("FFMPEG_RENDERER_OUTPUT_DIR", ".output"))
 
 WORK_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -27,6 +39,7 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 # ---------------------------------------------------------------------------
 # App setup
 # ---------------------------------------------------------------------------
+
 app = FastAPI(
     title="FFmpeg Renderer API",
     version="0.1.0",
@@ -35,117 +48,139 @@ app = FastAPI(
 
 jobs: Dict[str, Dict[str, Any]] = {}  # in-memory job store
 
+_RENDER_TIMEOUT: int = int(os.environ.get("RENDER_TIMEOUT", "3600"))  # default 1 hour
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+_VALID_KEYS: set = {"input", "audio", "subtitles", "output"}
+
 def _require_auth(authorization: Optional[str] = Header(None)):
-    """Return an HTTPException (401) if bearer token is missing / wrong."""
-    expected = BEARER_TOKEN.strip() if BEARER_TOKEN else ""
-    if not expected:
-        return  # no auth configured
+    """Return an HTTPException (401) if bearer token is missing or wrong."""
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(401, "Missing or malformed Authorization header")
-    if authorization[7:].strip() != expected:
+    if authorization[7:].strip() != _BEARER_TOKEN:
         raise HTTPException(401, "Invalid bearer token")
 
 
-def _safe_path(user_path: str) -> Path:
-    """Resolve and validate a user-supplied path under WORK_DIR / OUTPUT_DIR."""
+def _resolve_under(base: Path, user_path: str) -> Path:
+    """Resolve user path strictly under base directory."""
     resolved = Path(user_path).expanduser().resolve()
-    for base in (WORK_DIR, OUTPUT_DIR):
-        try:
-            resolved.relative_to(base)
-        except ValueError:
-            continue
-        else:
-            return resolved
-    raise ValueError(f"Path {user_path} escapes work/output directory")
+    try:
+        resolved.relative_to(base)
+    except ValueError:
+        raise ValueError(f"Path {user_path} escapes directory {base}")
+    if not resolved.exists():
+        raise FileNotFoundError(f"File not found: {resolved}")
+    return resolved
 
 
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
+
 @app.get("/health")
 def health():
-    """Public health / readiness check."""
-    return {"status": "ok", "timestamp": datetime.utcnow().isoformat()}
+    """Public health check – verify ffmpeg and ffprobe are available."""
+    for binary in ("ffmpeg", "ffprobe"):
+        if shutil.which(binary) is None:
+            return {"status": "unhealthy", "timestamp": datetime.now(timezone.utc).isoformat()}
+    return {"status": "ok", "timestamp": datetime.now(timezone.utc).isoformat()}
 
 
-@app.post("/jobs")
+@app.post("/jobs", status_code=202)
 def submit_job(
     manifest: Dict[str, Any],
     authorization: Optional[str] = Header(None),
 ):
-    """Submit a render job (background execution)."""
+    """Submit a render job (asynchronous execution)."""
     _require_auth(authorization)
 
-    # Validate required fields
+    # Reject unknown keys
+    unknown_keys = set(manifest.keys()) - _VALID_KEYS
+    if unknown_keys:
+        raise HTTPException(400, f"Unknown manifest keys: {', '.join(sorted(unknown_keys))}")
+
+    # Validate required keys
     for field in ("input", "output"):
         if field not in manifest:
             raise HTTPException(400, f"Missing required field: {field}")
 
-    # Sanitise paths – reject anything outside safe directories
+    # Validate and resolve input/audio/subtitles under WORK_DIR
+    safe_manifest: Dict[str, Any] = {}
+    for key in ("input", "audio", "subtitles"):
+        if key in manifest:
+            try:
+                safe_manifest[key] = str(_resolve_under(WORK_DIR, manifest[key]))
+            except (ValueError, FileNotFoundError) as exc:
+                raise HTTPException(403, str(exc))
+
+    # Validate output under OUTPUT_DIR
     try:
-        manifest["input"] = str(_safe_path(manifest["input"]))
-        manifest["output"] = str(_safe_path(manifest["output"]))
-    except ValueError as exc:
+        safe_manifest["output"] = str(_resolve_under(OUTPUT_DIR, manifest["output"]))
+    except (ValueError, FileNotFoundError) as exc:
         raise HTTPException(403, str(exc))
 
-    if manifest.get("audio"):
-        try:
-            manifest["audio"] = str(_safe_path(manifest["audio"]))
-        except ValueError as exc:
-            raise HTTPException(403, str(exc))
-
-    if manifest.get("subtitles"):
-        try:
-            manifest["subtitles"] = str(_safe_path(manifest["subtitles"]))
-        except ValueError as exc:
-            raise HTTPException(403, str(exc))
+    # Reject empty string values
+    for key, value in safe_manifest.items():
+        if isinstance(value, str) and not value.strip():
+            raise HTTPException(400, f"Empty value for field: {key}")
 
     job_id = uuid.uuid4().hex[:12]
-    jobs[job_id] = {"status": "submitted", "manifest": manifest, "created_at": datetime.utcnow().isoformat()}
-
-    # --- Background render (simple thread for demo; swap for Celery/Redis in prod) ---
-    import threading
+    jobs[job_id] = {
+        "status": "accepted",
+        "manifest": safe_manifest,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "output_path": safe_manifest["output"],
+    }
 
     def _run():
-        jobs[job_id]["status"] = "running"
+        jobs[job_id]["status"] = "processing"
         try:
-            report = render(manifest)
-            jobs[job_id]["status"] = "passed"
-            jobs[job_id]["report"] = report
+ inputs = [{"path": safe_manifest["input"]}]
+            if safe_manifest.get("audio"):
+ inputs.append({"path": safe_manifest["audio"]})
+ outputs = [{"path": safe_manifest["output"]}]
+ metadata: Dict[str, Any] = {}
+            if safe_manifest.get("subtitles"):
+ metadata["subtitles"] = safe_manifest["subtitles"]
+ status, stdout, stderr = render(inputs, outputs, metadata)
+ jobs[job_id]["status"] = status.value if hasattr(status, "value") else str(status)
         except Exception as exc:
-            jobs[job_id]["status"] = "failed"
-            jobs[job_id]["error"] = str(exc)
+ jobs[job_id]["status"] = "failed"
+ jobs[job_id]["error"] = str(exc)
 
-    threading.Thread(target=_run, daemon=True).start()
+ threading.Thread(target=_run, daemon=True).start()
 
-    return {"job_id": job_id, "status": "submitted"}
+    return {"job_id": job_id, "status": "accepted", "created_at": jobs[job_id]["created_at"]}
 
 
 @app.get("/jobs/{job_id}")
 def get_job(job_id: str, authorization: Optional[str] = Header(None)):
     """Query job status."""
     _require_auth(authorization)
-    job = jobs.get(job_id)
+ job = jobs.get(job_id)
     if not job:
         raise HTTPException(404, "Job not found")
-    return {k: v for k, v in job.items() if k != "manifest"}  # keep it light
+    return {
+        "job_id": job_id,
+        "status": job["status"],
+        "created_at": job["created_at"],
+        "output_path": job.get("output_path"),
+    }
 
 
-@app.get("/output/{job_id}/{filename}")
-def get_output(job_id: str, filename: str, authorization: Optional[str] = Header(None)):
-    """Retrieve rendered output file safely."""
+@app.get("/output/{job_id}")
+def get_output(job_id: str, authorization: Optional[str] = Header(None)):
+    """Serve the exact output file for the completed job."""
     _require_auth(authorization)
-    job = jobs.get(job_id)
-    if not job or job["status"] != "passed":
+ job = jobs.get(job_id)
+    if not job or job["status"] != "success":
         raise HTTPException(400, "Job not completed successfully")
-
-    output_file = (OUTPUT_DIR / filename).resolve()
+ output_file = Path(job["output_path"])
     try:
-        output_file.relative_to(OUTPUT_DIR)
+ output_file.relative_to(OUTPUT_DIR)
     except ValueError:
         raise HTTPException(403, "Access denied")
     if not output_file.exists():
@@ -153,10 +188,5 @@ def get_output(job_id: str, filename: str, authorization: Optional[str] = Header
     return FileResponse(output_file)
 
 
-# ---------------------------------------------------------------------------
-# CLI entry-point
-# ---------------------------------------------------------------------------
 if __name__ == "__main__":
-    import os
-    BEARER_TOKEN = os.environ.get("FFMMRENDERER_BEARER_TOKEN", BEARER_TOKEN)
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
+ uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
