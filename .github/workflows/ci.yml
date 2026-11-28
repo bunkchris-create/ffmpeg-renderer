@@ -12,13 +12,73 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
       - name: Install FFmpeg
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
+
       - name: Check syntax
         run: python -m py_compile src/worker.py
+
+      - name: Generate synthetic test media
+        run: |
+          mkdir -p test-assets
+          # Generate a 2-second synthetic 1080p video + stereo audio
+          ffmpeg -y -hide_banner \
+            -f lavfi \
+            -i "color=c=blue:s=1920x1080:d=2:r=30,format=yuv420p" \
+            -f lavfi \
+            -i "sine=frequency=440:duration=2" \
+            -c:v libx264 -preset ultrafast -pix_fmt yuv420p \
+            -c:a aac -b:a 128k -shortest \
+            test-assets/synthetic-source.mp4
+
+      - name: Verify generated test media
+        run: |
+          ffprobe -v error -show_streams -of json test-assets/synthetic-source.mp4 | python -c "
+          import json,sys
+          d=json.load(sys.stdin)
+          streams=[s for s in d['streams'] if s['codec_type']=='video']
+          assert len(streams)>=1,'no video stream'
+          v=streams[0]
+          assert v['width']==1920,v['width']
+          assert v['height']==1080,v['height']
+          assert v['codec_name']=='h264',v['codec_name']
+          print(f'Video OK: {v[\"width\"]}x{v[\"height\"]} {v[\"codec_name\"]}')
+          "
+
+      - name: Run end-to-end render test
+        run: |
+          python src/worker.py examples/test-manifest.json
+
+      - name: Validate output MP4
+        run: |
+          python -c "
+          import json,subprocess,sys
+          from pathlib import Path
+          out='out/synthetic-landscape.mp4'
+          p=Path(out)
+          assert p.is_file(),f'{out} missing'
+          assert p.stat().st_size>0,f'{out} is empty'
+          r=subprocess.run(['ffprobe','-v','error','-show_format','-show_streams','-of','json',out],
+                           capture_output=True,text=True,check=True)
+          d=json.loads(r.stdout)
+          streams=d.get('streams',[])
+          video=[s for s in streams if s['codec_type']=='video']
+          audio=[s for s in streams if s['codec_type']=='audio']
+          fmt=d.get('format',{})
+          assert len(video)==1,f'expected 1 video stream, got {len(video)}'
+          assert len(audio)==1,f'expected 1 audio stream, got {len(audio)}'
+          v=video[0]
+          assert v['width']==1920,f'expected width 1920 got {v[\"width\"]}'
+          assert v['height']==1080,f'expected height 1080 got {v[\"height\"]}'
+          assert v['codec_name']=='h264',f'expected h264 got {v[\"codec_name\"]}'
+          assert fmt.get('duration','0')!='0','duration is 0'
+          print(f'Output OK: {out} ({p.stat().st_size} bytes, {fmt[\"duration\"]}s, {v[\"width\"]}x{v[\"height\"]})')
+          "
