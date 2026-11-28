@@ -1,0 +1,6 @@
+{
+  "input": "test-assets/synthetic-source.mp4",
+  "output": "out/synthetic-landscape.mp4",
+  "profile": "landscape",
+  "preset": "veryfast"
+}
